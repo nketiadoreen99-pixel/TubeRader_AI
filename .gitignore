@@ -1,0 +1,8 @@
+.env
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+youtube_research.db
+youtube_research.db-shm
+youtube_research.db-wal
