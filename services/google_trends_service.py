@@ -225,6 +225,63 @@ class GoogleTrendsService:
             "errors": list(dict.fromkeys(errors)),
         }
 
+    async def research_topics_interest(
+        self, topics: list[str], country: str = "Worldwide"
+    ) -> dict[str, dict[str, Any]]:
+        """
+        Fetch interest metrics for a list of topic candidates across 30d, 90d, and 12m
+        timeframes.  Returns a dict keyed by topic string with aggregated metrics.
+        """
+        geo = normalize_country(country)
+        output: dict[str, dict[str, Any]] = {}
+        for start in range(0, len(topics), 5):
+            batch = list(dict.fromkeys(
+                t.strip() for t in topics[start:start + 5] if t.strip()
+            ))
+            if not batch:
+                continue
+            results_30d, results_90d, results_12m = await asyncio.gather(
+                self._interest_request(batch, geo, TIMEFRAMES["30d"]),
+                self._interest_request(batch, geo, TIMEFRAMES["90d"]),
+                self._interest_request(batch, geo, TIMEFRAMES["12m"]),
+                return_exceptions=True,
+            )
+            for topic in batch:
+                m30 = (results_30d or {}).get(topic) if not isinstance(results_30d, Exception) else None
+                m90 = (results_90d or {}).get(topic) if not isinstance(results_90d, Exception) else None
+                m12 = (results_12m or {}).get(topic) if not isinstance(results_12m, Exception) else None
+                # Determine the best available interest score and direction
+                interest = None
+                direction = "unavailable"
+                change = None
+                for metric in (m90, m30, m12):
+                    if metric and metric.get("latest_interest") is not None:
+                        interest = metric["latest_interest"]
+                        direction = metric.get("direction", "unavailable")
+                        change = metric.get("change_percent")
+                        break
+                output[topic] = {
+                    "latest_interest": interest,
+                    "direction": direction,
+                    "change_percent": change,
+                    "30d": {
+                        "latest_interest": m30.get("latest_interest") if m30 else None,
+                        "direction": m30.get("direction", "unavailable") if m30 else "unavailable",
+                        "change_percent": m30.get("change_percent") if m30 else None,
+                    },
+                    "90d": {
+                        "latest_interest": m90.get("latest_interest") if m90 else None,
+                        "direction": m90.get("direction", "unavailable") if m90 else "unavailable",
+                        "change_percent": m90.get("change_percent") if m90 else None,
+                    },
+                    "12m": {
+                        "latest_interest": m12.get("latest_interest") if m12 else None,
+                        "direction": m12.get("direction", "unavailable") if m12 else "unavailable",
+                        "change_percent": m12.get("change_percent") if m12 else None,
+                    },
+                }
+        return output
+
     async def interest(self, keywords: list[str], country: str) -> dict[str, int | None]:
         """Compatibility adapter for the former trend-change-only service."""
         results = await self.get_interest_over_time_batch(keywords, country)

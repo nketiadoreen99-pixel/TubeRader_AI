@@ -63,143 +63,189 @@ class ResearchService:
                     result["warnings"].append("Local storage could not save this cached report; it may not appear in history.")
                 return result
 
-            if progress:
-                await progress("Searching current YouTube videos…")
-            seed_payload = await self.youtube.search(niche, country, video_format, limit=50)
-            seed_videos = parse_search_results(seed_payload)
-            if not seed_videos:
-                raise ValueError(f"No YouTube videos were found for “{niche}”. Try a more specific niche.")
-
-            if progress:
-                await progress("Collecting Google Trends interest, related queries, and rising topics…")
-            trend_research = await self.trends.research_keyword(niche, country)
             warnings: list[str] = []
+
+            # ------------------------------------------------------------------ #
+            # STEP 1 — Google Trends: discover what people actually search for    #
+            # ------------------------------------------------------------------ #
+            if progress:
+                await progress("Collecting Google Trends data — related & rising search queries…")
+            trend_research = await self.trends.research_keyword(niche, country)
             if trend_research.get("errors"):
                 warnings.append(
                     "Some Google Trends data could not be retrieved; YouTube research continued. "
                     + "; ".join(trend_research["errors"][:2])
                 )
 
-            trend_terms = _trend_candidate_terms(trend_research, limit=5)
-            trend_video_results = await asyncio.gather(
-                *(self._search_topic({"keyword": term}, country, video_format) for term in trend_terms),
+            # ------------------------------------------------------------------ #
+            # STEP 2 — Gemini: derive topic candidates from Trends data           #
+            # ------------------------------------------------------------------ #
+            if progress:
+                await progress("Identifying the most searched topics within this niche…")
+            topic_candidates = await self.gemini.discover_topics(
+                niche, trend_research, max_topics=settings.max_topics
+            )
+
+            # Relevance filter — remove off-topic suggestions
+            if topic_candidates:
+                topic_candidates = await self.gemini.classify_relevance(niche, topic_candidates)
+
+            # Fallback: if Trends returned nothing useful, seed with the niche itself
+            if not topic_candidates:
+                topic_candidates = [niche]
+                warnings.append(
+                    "Google Trends returned insufficient data to discover sub-topics; "
+                    "YouTube research is using the niche keyword directly."
+                )
+
+            # Deduplicate, preserve order
+            seen_candidates: set[str] = set()
+            unique_candidates: list[str] = []
+            for t in topic_candidates:
+                if t.casefold() not in seen_candidates:
+                    seen_candidates.add(t.casefold())
+                    unique_candidates.append(t)
+            topic_candidates = unique_candidates[:settings.max_topics]
+
+            # ------------------------------------------------------------------ #
+            # STEP 3 — Google Trends: score each candidate across timeframes      #
+            # ------------------------------------------------------------------ #
+            if progress:
+                await progress(f"Measuring search interest for {len(topic_candidates)} topics…")
+            topic_interest_map = await self.trends.research_topics_interest(
+                topic_candidates, country
+            )
+
+            # ------------------------------------------------------------------ #
+            # STEP 4 — YouTube: search each topic and collect video evidence      #
+            # ------------------------------------------------------------------ #
+            if progress:
+                await progress(f"Checking YouTube performance for {len(topic_candidates)} topics…")
+            search_results = await asyncio.gather(
+                *(self._search_topic({"keyword": t}, country, video_format) for t in topic_candidates),
                 return_exceptions=True,
             )
-            trend_videos = []
-            for term, result in zip(trend_terms, trend_video_results):
-                if isinstance(result, asyncio.CancelledError):
-                    raise result
-                if isinstance(result, Exception):
-                    logger.warning("YouTube validation search failed for Trends query %s: %s", term, result)
-                    if "quota" in str(result).casefold():
-                        warnings.append("YouTube quota was exhausted while checking Google Trends queries.")
-                    continue
-                trend_videos.extend(result["videos"])
-            seed_videos = _prioritize_trend_evidence(seed_videos, trend_videos)
-            seed_videos = await self.youtube.enrich(seed_videos)
 
-            if progress:
-                await progress("Finding evidence-backed topics and analyzing trends…")
-            analysis = await self.gemini.analyze(
-                niche, seed_videos, settings.max_topics, trend_data=trend_research
-            )
-            topics = _grounded_topics(analysis.get("topics", []), seed_videos, settings.max_topics)
-            if not topics:
-                topics = _fallback_topics(seed_videos, settings.max_topics)
-            if not topics:
-                raise ValueError("The search results did not provide enough distinct topic evidence.")
-
-            if not settings.gemini_api_key:
-                warnings.append("Gemini is not configured; topics are extracted from retrieved video titles.")
-            if len(topics) < 20:
-                warnings.append(f"Only {len(topics)} evidence-backed topics were found; no topics were invented to fill the list.")
-            if len(topics) > 10:
-                warnings.append("YouTube API quota use can be significant: each topic requires a search request.")
-
-            if progress:
-                await progress(f"Checking YouTube performance for {len(topics)} topics…")
-            results = await asyncio.gather(
-                *(self._search_topic(topic, country, video_format) for topic in topics),
-                return_exceptions=True,
-            )
-            raw_topics = []
+            raw_topics: list[dict[str, Any]] = []
             all_videos: list[dict[str, Any]] = []
-            for topic, result in zip(topics, results):
+            for topic_name, result in zip(topic_candidates, search_results):
                 if isinstance(result, asyncio.CancelledError):
                     raise result
                 if isinstance(result, Exception):
                     if "quota" in str(result).casefold():
                         warnings.append("YouTube quota was exhausted; some topics have incomplete video data.")
                     else:
-                        logger.warning("Topic lookup failed for %s: %s", topic["keyword"], result)
-                    raw_topics.append({**topic, "videos": [], "total_results": None})
+                        logger.warning("Topic YouTube search failed for %s: %s", topic_name, result)
+                    raw_topics.append({
+                        "topic": topic_name,
+                        "keyword": topic_name,
+                        "related_keywords": [],
+                        "why_trending": "",
+                        "evidence_video_ids": [],
+                        "videos": [],
+                        "total_results": None,
+                    })
                 else:
                     topic_videos = result["videos"]
-                    raw_topics.append({**topic, **result})
+                    raw_topics.append({
+                        "topic": topic_name,
+                        "keyword": topic_name,
+                        "related_keywords": [],
+                        "why_trending": "",
+                        "evidence_video_ids": [v["video_id"] for v in topic_videos[:5]],
+                        "videos": topic_videos,
+                        "total_results": result.get("total_results"),
+                    })
                     all_videos.extend(topic_videos)
-            unique_videos = list({video["video_id"]: video for video in all_videos}.values())
+
+            # Enrich videos with views, subscribers, duration, etc.
+            if progress:
+                await progress("Enriching YouTube video data…")
+            unique_videos = list({v["video_id"]: v for v in all_videos}.values())
             unique_videos = await self.youtube.enrich(unique_videos)
-            videos_by_id = {video["video_id"]: video for video in unique_videos}
-            completed = []
+            videos_by_id = {v["video_id"]: v for v in unique_videos}
+
+            # Apply format filter (Shorts vs Long-form)
+            completed: list[dict[str, Any]] = []
             for topic in raw_topics:
                 if video_format.startswith("YouTube Shorts"):
                     videos = [
-                        videos_by_id[video["video_id"]]
-                        for video in topic["videos"]
-                        if video["video_id"] in videos_by_id
-                        and videos_by_id[video["video_id"]].get("duration_seconds") is not None
-                        and videos_by_id[video["video_id"]]["duration_seconds"] <= 60
+                        videos_by_id[v["video_id"]]
+                        for v in topic["videos"]
+                        if v["video_id"] in videos_by_id
+                        and videos_by_id[v["video_id"]].get("duration_seconds") is not None
+                        and videos_by_id[v["video_id"]]["duration_seconds"] <= 60
                     ]
                 else:
                     videos = [
-                        videos_by_id[video["video_id"]]
-                        for video in topic["videos"]
-                        if video["video_id"] in videos_by_id
+                        videos_by_id[v["video_id"]]
+                        for v in topic["videos"]
+                        if v["video_id"] in videos_by_id
                     ]
                 completed.append({**topic, "videos": videos})
 
+            # ------------------------------------------------------------------ #
+            # STEP 5 — Score each topic using Trends + YouTube signals            #
+            # ------------------------------------------------------------------ #
             if progress:
-                await progress("Calculating opportunities and assembling your report…")
-            trend_metrics = await self.trends.get_interest_over_time_batch(
-                [item["keyword"] for item in completed], country
-            )
-            trend_errors = list(dict.fromkeys(
-                metric["error"] for metric in trend_metrics.values() if metric.get("error")
-            ))
-            if trend_errors:
-                warnings.append(
-                    "Some topic-level Google Trends interest was unavailable; YouTube data was retained. "
-                    + "; ".join(trend_errors[:2])
-                )
+                await progress("Calculating opportunity scores and assembling report…")
             google_volumes = await self.keywords.google_search_volumes(
                 [item["keyword"] for item in completed], country
             )
             for item in completed:
-                trend_metric = trend_metrics.get(item["keyword"], {})
-                trend = trend_metric.get("change_percent")
+                interest_data = topic_interest_map.get(item["keyword"], {})
+                trend_change = interest_data.get("change_percent")
                 volume_data = google_volumes.get(item["keyword"].casefold(), {})
                 volume = volume_data.get("volume")
-                item["trend_change"] = trend
-                item["google_trends_interest"] = trend_metric.get("latest_interest")
-                item["google_trends_direction"] = trend_metric.get("direction", "unavailable")
-                item["google_trends_timeframe"] = trend_metric.get("timeframe", "today 3-m")
-                item["google_trends_comparison_keywords"] = trend_metric.get("comparison_keywords", [])
+
+                item["trend_change"] = trend_change
+                item["google_trends_interest"] = interest_data.get("latest_interest")
+                item["google_trends_direction"] = interest_data.get("direction", "unavailable")
+                item["google_trends_timeframe"] = "today 3-m"
+                item["google_trends_comparison_keywords"] = [item["keyword"]]
+                item["google_trends_30d"] = interest_data.get("30d", {})
+                item["google_trends_90d"] = interest_data.get("90d", {})
+                item["google_trends_12m"] = interest_data.get("12m", {})
                 item["google_volume"] = volume
                 item["google_volume_source"] = volume_data.get("source")
                 item["competition"] = analyze_competition(item["videos"], item["total_results"])
-                score = score_opportunity(item["videos"], trend, item["competition"])
+                score = score_opportunity(item["videos"], trend_change, item["competition"])
                 item["opportunity_score"] = score["score"]
                 item["score_components"] = score["components"]
                 item["score_reason"] = score["reason"]
                 item["viral_opportunity"] = score["viral_opportunity"]
                 item["viral_video_ids"] = score["viral_video_ids"]
-                item["related_keywords"] = item.get("related_keywords", [])
+
+                # Boost score when Google Trends interest is strong and direction is rising
+                g_interest = item["google_trends_interest"] or 0
+                if g_interest >= 70 and item["google_trends_direction"] == "rising":
+                    item["opportunity_score"] = min(100, item["opportunity_score"] + 8)
+                elif g_interest >= 50 and item["google_trends_direction"] == "rising":
+                    item["opportunity_score"] = min(100, item["opportunity_score"] + 4)
+
             completed.sort(key=lambda item: item["opportunity_score"], reverse=True)
 
+            # ------------------------------------------------------------------ #
+            # STEP 6 — Gemini: best-topic explanation for the #1 topic            #
+            # ------------------------------------------------------------------ #
+            best_topic_why = ""
+            if completed:
+                best_topic_why = await self.gemini.summarize_best_topic(niche, completed[0])
+                completed[0]["why_trending"] = best_topic_why
+
+            # ------------------------------------------------------------------ #
+            # STEP 7 — Final analysis (keyword groups, emerging trends)           #
+            # ------------------------------------------------------------------ #
             final_analysis = await self.gemini.analyze_results(niche, completed)
             recommendations = _recommendations(final_analysis.get("recommendations", []), completed)
             if settings.gemini_api_key and not final_analysis:
                 warnings.append("Gemini analysis was unavailable; recommendations use calculated research scores.")
+
+            if len(completed) < 5:
+                warnings.append(
+                    f"Only {len(completed)} relevant topics were found for this niche from Google Trends."
+                )
+
             report = {
                 "id": str(uuid.uuid4()),
                 "niche": niche,
@@ -220,7 +266,7 @@ class ResearchService:
                 ),
                 "recommendations": recommendations,
                 "emerging_trends": _strings(
-                    final_analysis.get("emerging_trends") or analysis.get("emerging_trends", []), 6
+                    final_analysis.get("emerging_trends", []), 6
                 ),
                 "keyword_groups": _keyword_groups(final_analysis.get("keyword_groups", []), completed),
                 "warnings": warnings,
@@ -254,83 +300,10 @@ class ResearchService:
 def validate_niche(value: str) -> str:
     niche = " ".join(value.strip().split())
     if not niche or len(niche) > 100 or not any(character.isalnum() for character in niche):
-        raise ValueError("Please send a niche between 1 and 100 characters, such as “Finance” or “AI in healthcare”.")
+        raise ValueError('Please send a niche between 1 and 100 characters, such as "Finance" or "AI in healthcare".')
     if niche.startswith("/"):
         raise ValueError("Send a niche name, not a command.")
     return niche
-
-
-def _grounded_topics(raw: Any, seed: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
-    if not isinstance(raw, list):
-        return []
-    evidence_ids = {video["video_id"] for video in seed}
-    out, seen = [], set()
-    for item in raw:
-        if not isinstance(item, dict):
-            continue
-        topic = _clean(item.get("topic"), 100)
-        keyword = _clean(item.get("keyword"), 80)
-        ids = item.get("evidence_video_ids", [])
-        matching_ids = [
-            video_id for video_id in ids
-            if isinstance(video_id, str)
-            and video_id in evidence_ids
-            and _has_title_evidence(topic, keyword, video_id, seed)
-        ] if isinstance(ids, list) else []
-        if not topic or not keyword or not matching_ids:
-            continue
-        if keyword.casefold() in seen:
-            continue
-        seen.add(keyword.casefold())
-        out.append({
-            "topic": topic,
-            "keyword": keyword,
-            "related_keywords": _strings(item.get("related_keywords", []), 4),
-            "why_trending": _clean(item.get("why_trending"), 300),
-            "evidence_video_ids": matching_ids[:5],
-        })
-        if len(out) >= limit:
-            break
-    return out
-
-
-def _has_title_evidence(topic: str, keyword: str, video_id: str, seed: list[dict[str, Any]]) -> bool:
-    video = next((item for item in seed if item["video_id"] == video_id), None)
-    if not video:
-        return False
-    title_words = {
-        word.casefold() for word in _words(video.get("title", ""))
-        if word.casefold() not in STOPWORDS
-    }
-    candidate_words = {
-        word.casefold() for word in _words(f"{topic} {keyword}")
-        if word.casefold() not in STOPWORDS
-    }
-    return bool(title_words.intersection(candidate_words))
-
-
-def _words(value: str) -> list[str]:
-    return re.findall(r"[^\W\d_][\w'-]{2,}", value, flags=re.UNICODE)
-
-
-def _fallback_topics(seed: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
-    seen, topics = set(), []
-    for video in seed:
-        words = _words(video.get("title", ""))
-        keyword = " ".join(word for word in words if word.casefold() not in STOPWORDS)[:80].strip()
-        if len(keyword) < 4 or keyword.casefold() in seen:
-            continue
-        seen.add(keyword.casefold())
-        topics.append({
-            "topic": video["title"][:100],
-            "keyword": keyword,
-            "related_keywords": [],
-            "why_trending": "Derived from a currently retrieved YouTube video title.",
-            "evidence_video_ids": [video["video_id"]],
-        })
-        if len(topics) >= limit:
-            break
-    return topics
 
 
 def _recommendations(raw: Any, topics: list[dict[str, Any]]) -> list[dict[str, str]]:
@@ -354,7 +327,7 @@ def _recommendations(raw: Any, topics: list[dict[str, Any]]) -> list[dict[str, s
         if not any(item["topic"] == topic["topic"] for item in recommendations):
             recommendations.append({
                 "topic": topic["topic"],
-                "rationale": f"Observed opportunity score {topic['opportunity_score']}/100 from current YouTube and trend signals.",
+                "rationale": f"Opportunity score {topic['opportunity_score']}/100 from current YouTube and Trends signals.",
             })
     score_by_topic = {topic["topic"]: topic["opportunity_score"] for topic in topics}
     recommendations.sort(key=lambda item: score_by_topic.get(item["topic"], 0), reverse=True)
@@ -391,41 +364,6 @@ def _strings(value: Any, limit: int) -> list[str]:
     if not isinstance(value, list):
         return []
     return [_clean(item, 250) for item in value if _clean(item, 250)][:limit]
-
-
-def _trend_candidate_terms(trend_data: dict[str, Any], limit: int) -> list[str]:
-    candidates: list[str] = []
-    for collection in (
-        trend_data.get("rising_queries", []),
-        trend_data.get("rising_topics", []),
-        trend_data.get("related_queries", []),
-        trend_data.get("related_topics", []),
-    ):
-        for item in collection:
-            if not isinstance(item, dict):
-                continue
-            value = (
-                item.get("query")
-                or item.get("topic_title")
-                or item.get("title")
-            )
-            term = _clean(value, 80)
-            if term and term.casefold() not in {candidate.casefold() for candidate in candidates}:
-                candidates.append(term)
-                if len(candidates) >= limit:
-                    return candidates
-    return candidates
-
-
-def _prioritize_trend_evidence(
-    seed_videos: list[dict[str, Any]], trend_videos: list[dict[str, Any]]
-) -> list[dict[str, Any]]:
-    trend_unique = list({video["video_id"]: video for video in trend_videos}.values())
-    seed_unique = list({video["video_id"]: video for video in seed_videos}.values())
-    trend_ids = {video["video_id"] for video in trend_unique[:15]}
-    return trend_unique[:15] + [
-        video for video in seed_unique if video["video_id"] not in trend_ids
-    ][:35]
 
 
 def _combine_trend_items(
